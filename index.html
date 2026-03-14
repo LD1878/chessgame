@@ -1,0 +1,564 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Minimalist 3D Chess</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+            touch-action: none; /* prevents pull-to-refresh and panning */
+        }
+        #info {
+            position: absolute;
+            top: 16px;
+            left: 16px;
+            background: rgba(20, 20, 30, 0.7);
+            backdrop-filter: blur(8px);
+            color: white;
+            padding: 8px 16px;
+            border-radius: 40px;
+            font-size: 14px;
+            font-weight: 400;
+            letter-spacing: 0.5px;
+            border: 1px solid rgba(255,255,255,0.1);
+            pointer-events: none;
+            z-index: 10;
+        }
+        #reset {
+            position: absolute;
+            bottom: 24px;
+            right: 24px;
+            background: rgba(30, 30, 40, 0.8);
+            backdrop-filter: blur(8px);
+            color: #ddd;
+            border: 1px solid rgba(255,255,255,0.15);
+            border-radius: 40px;
+            padding: 10px 20px;
+            font-size: 16px;
+            font-weight: 500;
+            cursor: pointer;
+            transition: all 0.2s ease;
+            z-index: 10;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.3);
+            letter-spacing: 0.3px;
+            user-select: none;
+        }
+        #reset:active {
+            background: rgba(60, 60, 80, 0.9);
+            transform: scale(0.96);
+        }
+        @media (max-width: 600px) {
+            #info { font-size: 12px; padding: 6px 12px; }
+            #reset { padding: 8px 16px; font-size: 14px; }
+        }
+    </style>
+</head>
+<body>
+    <div id="info">⚫ Black's turn</div>
+    <div id="reset">↺ New game</div>
+
+    <!-- Import Three.js and chess.js from CDN -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.128.0/build/three.module.js",
+                "chess.js": "https://unpkg.com/chess.js@0.10.3/chess.js"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { Chess } from 'chess.js';
+
+        // --- Configuration ---
+        const SQUARE_SIZE = 1.0;
+        const BOARD_SIZE = 8;
+        const PIECE_HEIGHT = 0.4; // base offset from board
+
+        // --- State ---
+        const game = new Chess();
+        let selectedSquare = null; // { row, col } or null
+        let possibleMoves = [];     // array of { row, col } (target squares)
+        let piecesGroup = new THREE.Group();
+        let highlightsGroup = new THREE.Group();
+        let boardSquares = [];      // 2D array of mesh references for raycasting
+        let currentTurn = 'w';       // 'w' or 'b'
+        
+        // --- Three.js Setup ---
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x111122); // deep navy
+
+        const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.set(6, 8, 10);
+        camera.lookAt(0, 2, 0);
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.type = THREE.PCFSoftShadowMap; // softer edges
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2)); // limit for performance
+        document.body.appendChild(renderer.domElement);
+
+        // --- Lighting ---
+        // Ambient base
+        const ambientLight = new THREE.AmbientLight(0x404060);
+        scene.add(ambientLight);
+
+        // Main directional light (sun)
+        const sunLight = new THREE.DirectionalLight(0xfff5e6, 1.2);
+        sunLight.position.set(5, 15, 10);
+        sunLight.castShadow = true;
+        sunLight.receiveShadow = true;
+        sunLight.shadow.mapSize.width = 1024;
+        sunLight.shadow.mapSize.height = 1024;
+        const d = 12;
+        sunLight.shadow.camera.left = -d;
+        sunLight.shadow.camera.right = d;
+        sunLight.shadow.camera.top = d;
+        sunLight.shadow.camera.bottom = -d;
+        sunLight.shadow.camera.near = 2;
+        sunLight.shadow.camera.far = 30;
+        sunLight.shadow.bias = -0.0005;
+        scene.add(sunLight);
+
+        // Fill light from below (warm)
+        const fillLight = new THREE.PointLight(0x446688, 0.5);
+        fillLight.position.set(-3, 5, 5);
+        scene.add(fillLight);
+
+        // Back rim light
+        const rimLight = new THREE.PointLight(0x88aaff, 0.4);
+        rimLight.position.set(0, 8, -10);
+        scene.add(rimLight);
+
+        // --- Create the board (squares) ---
+        const boardGroup = new THREE.Group();
+        const squareGeom = new THREE.BoxGeometry(SQUARE_SIZE * 0.98, 0.15, SQUARE_SIZE * 0.98); // slight gap
+        const darkMat = new THREE.MeshStandardMaterial({ color: 0x3a3f5e, roughness: 0.3, metalness: 0.1, emissive: 0x000000 });
+        const lightMat = new THREE.MeshStandardMaterial({ color: 0xeae6d6, roughness: 0.4, metalness: 0.05, emissive: 0x000000 });
+
+        for (let row = 0; row < BOARD_SIZE; row++) {
+            boardSquares[row] = [];
+            for (let col = 0; col < BOARD_SIZE; col++) {
+                const isLight = (row + col) % 2 === 0;
+                const mat = isLight ? lightMat : darkMat;
+                const square = new THREE.Mesh(squareGeom, mat);
+                square.position.x = col - 3.5;
+                square.position.y = 0;
+                square.position.z = row - 3.5; // row corresponds to rank (0 = rank 8? careful: we'll map later)
+                square.receiveShadow = true;
+                square.castShadow = false;
+                
+                // Store metadata for raycasting (row, col)
+                square.userData = { type: 'square', row, col };
+                boardGroup.add(square);
+                boardSquares[row][col] = square;
+            }
+        }
+        scene.add(boardGroup);
+
+        // Add a subtle glossy floor plane under the board for reflections (optional)
+        const floorGeom = new THREE.PlaneGeometry(9, 9);
+        const floorMat = new THREE.MeshStandardMaterial({ color: 0x1a1a2e, roughness: 0.6, metalness: 0.2, emissive: 0x000000, transparent: true, opacity: 0.3 });
+        const floor = new THREE.Mesh(floorGeom, floorMat);
+        floor.rotation.x = -Math.PI / 2;
+        floor.position.y = -0.1;
+        floor.receiveShadow = true;
+        scene.add(floor);
+
+        // Add a faint rim around the board (minimalist)
+        const rimMat = new THREE.MeshStandardMaterial({ color: 0x888888, roughness: 0.5, metalness: 0.3 });
+        const rimGeom = new THREE.BoxGeometry(8.2, 0.1, 8.2);
+        const rim = new THREE.Mesh(rimGeom, rimMat);
+        rim.position.y = -0.05;
+        rim.receiveShadow = true;
+        scene.add(rim);
+
+        scene.add(piecesGroup);
+        scene.add(highlightsGroup);
+
+        // --- Helper: create a piece from primitive shapes (stylized but elegant) ---
+        function createPiece(type, color) {
+            const group = new THREE.Group();
+            const isWhite = color === 'w';
+            const pieceColor = isWhite ? 0xffffff : 0x222222;
+            const accentColor = isWhite ? 0xdddddd : 0x333333;
+            
+            // Base (common to all)
+            const baseGeom = new THREE.CylinderGeometry(0.4, 0.4, 0.15, 24);
+            const baseMat = new THREE.MeshStandardMaterial({ color: pieceColor, roughness: 0.3, metalness: 0.2 });
+            const base = new THREE.Mesh(baseGeom, baseMat);
+            base.position.y = 0.075;
+            base.castShadow = true;
+            base.receiveShadow = true;
+            group.add(base);
+
+            // Middle stem (for most pieces)
+            const stemGeom = new THREE.CylinderGeometry(0.25, 0.3, 0.25, 16);
+            const stemMat = new THREE.MeshStandardMaterial({ color: pieceColor, roughness: 0.3, metalness: 0.2 });
+            const stem = new THREE.Mesh(stemGeom, stemMat);
+            stem.position.y = 0.275;
+            stem.castShadow = true;
+            stem.receiveShadow = true;
+            
+            if (type === 'p') { // pawn
+                // Pawn: simple body + sphere head
+                const bodyGeom = new THREE.CylinderGeometry(0.3, 0.32, 0.3, 16);
+                const body = new THREE.Mesh(bodyGeom, baseMat);
+                body.position.y = 0.45;
+                body.castShadow = true;
+                body.receiveShadow = true;
+                group.add(body);
+                
+                const headGeom = new THREE.SphereGeometry(0.18, 16);
+                const headMat = new THREE.MeshStandardMaterial({ color: pieceColor, roughness: 0.2, metalness: 0.1 });
+                const head = new THREE.Mesh(headGeom, headMat);
+                head.position.y = 0.7;
+                head.castShadow = true;
+                head.receiveShadow = true;
+                group.add(head);
+            } else {
+                // For non-pawns, add the stem
+                group.add(stem);
+                
+                if (type === 'r') { // rook
+                    const topGeom = new THREE.CylinderGeometry(0.3, 0.3, 0.15, 8);
+                    const top = new THREE.Mesh(topGeom, baseMat);
+                    top.position.y = 0.5;
+                    top.castShadow = true;
+                    top.receiveShadow = true;
+                    group.add(top);
+                    
+                    // crenellations
+                    for (let i = 0; i < 4; i++) {
+                        const crenGeom = new THREE.BoxGeometry(0.12, 0.1, 0.12);
+                        const cren = new THREE.Mesh(crenGeom, baseMat);
+                        cren.position.x = 0.2 * Math.cos(i * Math.PI/2);
+                        cren.position.z = 0.2 * Math.sin(i * Math.PI/2);
+                        cren.position.y = 0.65;
+                        cren.castShadow = true;
+                        cren.receiveShadow = true;
+                        group.add(cren);
+                    }
+                } else if (type === 'n') { // knight
+                    // horse head approximation: a rotated cube + cylinder
+                    const headGeom = new THREE.CylinderGeometry(0.2, 0.2, 0.3, 8);
+                    headGeom.rotateZ(Math.PI/2);
+                    const head = new THREE.Mesh(headGeom, baseMat);
+                    head.position.set(0.2, 0.6, 0);
+                    head.castShadow = true;
+                    head.receiveShadow = true;
+                    group.add(head);
+                    
+                    const earGeom = new THREE.ConeGeometry(0.08, 0.15, 6);
+                    const ear = new THREE.Mesh(earGeom, baseMat);
+                    ear.position.set(0.35, 0.75, 0.1);
+                    ear.rotation.z = -0.3;
+                    ear.castShadow = true;
+                    ear.receiveShadow = true;
+                    group.add(ear);
+                    
+                    const ear2 = ear.clone();
+                    ear2.position.set(0.35, 0.75, -0.1);
+                    ear2.rotation.z = -0.3;
+                    group.add(ear2);
+                } else if (type === 'b') { // bishop
+                    // tapered cylinder with a notch
+                    const topGeom = new THREE.ConeGeometry(0.25, 0.4, 16);
+                    const top = new THREE.Mesh(topGeom, baseMat);
+                    top.position.y = 0.6;
+                    top.castShadow = true;
+                    top.receiveShadow = true;
+                    group.add(top);
+                    
+                    // little ball on top
+                    const ballGeom = new THREE.SphereGeometry(0.1, 8);
+                    const ball = new THREE.Mesh(ballGeom, baseMat);
+                    ball.position.y = 0.85;
+                    ball.castShadow = true;
+                    ball.receiveShadow = true;
+                    group.add(ball);
+                } else if (type === 'q') { // queen
+                    // wider base, then a sphere with a crown
+                    const lowerGeom = new THREE.CylinderGeometry(0.35, 0.4, 0.2, 16);
+                    const lower = new THREE.Mesh(lowerGeom, baseMat);
+                    lower.position.y = 0.4;
+                    lower.castShadow = true;
+                    lower.receiveShadow = true;
+                    group.add(lower);
+                    
+                    const sphereGeom = new THREE.SphereGeometry(0.22, 16);
+                    const sphere = new THREE.Mesh(sphereGeom, baseMat);
+                    sphere.position.y = 0.65;
+                    sphere.castShadow = true;
+                    sphere.receiveShadow = true;
+                    group.add(sphere);
+                    
+                    // small spikes
+                    for (let i = 0; i < 4; i++) {
+                        const spikeGeom = new THREE.ConeGeometry(0.07, 0.2, 6);
+                        const spike = new THREE.Mesh(spikeGeom, baseMat);
+                        spike.position.x = 0.2 * Math.cos(i * Math.PI/2);
+                        spike.position.z = 0.2 * Math.sin(i * Math.PI/2);
+                        spike.position.y = 0.8;
+                        spike.castShadow = true;
+                        spike.receiveShadow = true;
+                        group.add(spike);
+                    }
+                } else if (type === 'k') { // king
+                    // cross-like top
+                    const lowerGeom = new THREE.CylinderGeometry(0.35, 0.4, 0.2, 16);
+                    const lower = new THREE.Mesh(lowerGeom, baseMat);
+                    lower.position.y = 0.4;
+                    lower.castShadow = true;
+                    lower.receiveShadow = true;
+                    group.add(lower);
+                    
+                    const middleGeom = new THREE.CylinderGeometry(0.2, 0.22, 0.25, 12);
+                    const middle = new THREE.Mesh(middleGeom, baseMat);
+                    middle.position.y = 0.6;
+                    middle.castShadow = true;
+                    middle.receiveShadow = true;
+                    group.add(middle);
+                    
+                    const crossGeom = new THREE.BoxGeometry(0.1, 0.25, 0.1);
+                    const crossBarGeom = new THREE.BoxGeometry(0.25, 0.1, 0.1);
+                    const cross = new THREE.Mesh(crossGeom, baseMat);
+                    cross.position.y = 0.8;
+                    cross.castShadow = true;
+                    cross.receiveShadow = true;
+                    group.add(cross);
+                    
+                    const bar = new THREE.Mesh(crossBarGeom, baseMat);
+                    bar.position.y = 0.8;
+                    bar.position.x = 0.1;
+                    bar.castShadow = true;
+                    bar.receiveShadow = true;
+                    group.add(bar);
+                    
+                    const bar2 = bar.clone();
+                    bar2.position.x = -0.1;
+                    group.add(bar2);
+                    
+                    const bar3 = bar.clone();
+                    bar3.position.x = 0;
+                    bar3.position.z = 0.1;
+                    bar3.rotation.y = Math.PI/2;
+                    group.add(bar3);
+                    
+                    const bar4 = bar3.clone();
+                    bar4.position.z = -0.1;
+                    group.add(bar4);
+                }
+            }
+            
+            return group;
+        }
+
+        // --- Sync board: remove all pieces and rebuild from game state ---
+        function updateBoard() {
+            // Clear pieces group
+            while(piecesGroup.children.length > 0) {
+                piecesGroup.remove(piecesGroup.children[0]);
+            }
+            
+            const board = game.board();
+            for (let row = 0; row < 8; row++) {
+                for (let col = 0; col < 8; col++) {
+                    const piece = board[row][col];
+                    if (piece) {
+                        const pieceMesh = createPiece(piece.type, piece.color);
+                        pieceMesh.position.set(col - 3.5, 0.15, row - 3.5); // y = board thickness + half base
+                        pieceMesh.userData = { type: 'piece', row, col, piece: piece };
+                        piecesGroup.add(pieceMesh);
+                    }
+                }
+            }
+            
+            // Update turn indicator
+            currentTurn = game.turn();
+            document.getElementById('info').innerHTML = currentTurn === 'w' ? '⚪ White\'s turn' : '⚫ Black\'s turn';
+            
+            // Clear highlights
+            clearHighlights();
+        }
+
+        // --- Highlight squares (possible moves) ---
+        function clearHighlights() {
+            while(highlightsGroup.children.length > 0) {
+                highlightsGroup.remove(highlightsGroup.children[0]);
+            }
+        }
+
+        function showHighlights(moves) {
+            clearHighlights();
+            const highlightMat = new THREE.MeshStandardMaterial({
+                color: 0x44aaff,
+                emissive: 0x224466,
+                transparent: true,
+                opacity: 0.4,
+                side: THREE.DoubleSide
+            });
+            const highlightGeom = new THREE.CylinderGeometry(0.35, 0.35, 0.02, 16);
+            
+            moves.forEach(move => {
+                // move.to is algebraic like 'e4' -> convert to row, col
+                const toCol = move.to.charCodeAt(0) - 'a'.charCodeAt(0);
+                const toRow = 8 - parseInt(move.to[1]);
+                
+                const highlight = new THREE.Mesh(highlightGeom, highlightMat);
+                highlight.position.set(toCol - 3.5, 0.16, toRow - 3.5); // just above board
+                highlight.rotation.x = 0;
+                highlight.receiveShadow = false;
+                highlight.castShadow = false;
+                highlightsGroup.add(highlight);
+            });
+        }
+
+        // --- Touch / click handling ---
+        const raycaster = new THREE.Raycaster();
+        const mouse = new THREE.Vector2();
+
+        function onTap(event) {
+            event.preventDefault();
+            
+            // Get touch or mouse position
+            let clientX, clientY;
+            if (event.touches) {
+                clientX = event.touches[0].clientX;
+                clientY = event.touches[0].clientY;
+            } else {
+                clientX = event.clientX;
+                clientY = event.clientY;
+            }
+            
+            mouse.x = (clientX / renderer.domElement.clientWidth) * 2 - 1;
+            mouse.y = -(clientY / renderer.domElement.clientHeight) * 2 + 1;
+            
+            raycaster.setFromCamera(mouse, camera);
+            
+            // First intersect with board squares (to get row/col)
+            const intersects = raycaster.intersectObjects(boardGroup.children);
+            
+            if (intersects.length > 0) {
+                const square = intersects[0].object;
+                const { row, col } = square.userData;
+                
+                // Check if there is a piece at that square in our piecesGroup (we could also query game.board)
+                const pieceAtSquare = game.board()[row][col];
+                
+                // If we have a selected piece, try to move
+                if (selectedSquare) {
+                    const fromRow = selectedSquare.row;
+                    const fromCol = selectedSquare.col;
+                    const fromPiece = game.board()[fromRow][fromCol];
+                    
+                    // Check if the clicked square is in possibleMoves
+                    const moveTarget = possibleMoves.find(m => {
+                        const toCol = m.to.charCodeAt(0) - 'a'.charCodeAt(0);
+                        const toRow = 8 - parseInt(m.to[1]);
+                        return toRow === row && toCol === col;
+                    });
+                    
+                    if (moveTarget) {
+                        // Attempt move
+                        const result = game.move({
+                            from: moveTarget.from,
+                            to: moveTarget.to,
+                            promotion: 'q' // always promote to queen for simplicity
+                        });
+                        
+                        if (result) {
+                            // Move successful
+                            updateBoard();
+                            selectedSquare = null;
+                            possibleMoves = [];
+                            clearHighlights();
+                            
+                            // After move, check game over
+                            if (game.game_over()) {
+                                let message = '';
+                                if (game.in_checkmate()) message = 'Checkmate!';
+                                else if (game.in_stalemate()) message = 'Stalemate!';
+                                else if (game.in_threefold_repetition()) message = 'Repetition!';
+                                else message = 'Game over';
+                                setTimeout(() => alert(message), 100);
+                            }
+                        }
+                    } else {
+                        // Clicked elsewhere: if it's a piece of the current player, select it instead
+                        if (pieceAtSquare && pieceAtSquare.color === currentTurn) {
+                            // select new piece
+                            selectedSquare = { row, col };
+                            const moves = game.moves({ square: `${String.fromCharCode(97+col)}${8-row}`, verbose: true });
+                            possibleMoves = moves;
+                            showHighlights(possibleMoves);
+                        } else {
+                            // deselect
+                            selectedSquare = null;
+                            possibleMoves = [];
+                            clearHighlights();
+                        }
+                    }
+                } else {
+                    // No selected piece: if clicked square has a piece of current turn, select it
+                    if (pieceAtSquare && pieceAtSquare.color === currentTurn) {
+                        selectedSquare = { row, col };
+                        const moves = game.moves({ square: `${String.fromCharCode(97+col)}${8-row}`, verbose: true });
+                        possibleMoves = moves;
+                        showHighlights(possibleMoves);
+                    }
+                }
+            } else {
+                // Tapped empty space: deselect
+                selectedSquare = null;
+                possibleMoves = [];
+                clearHighlights();
+            }
+        }
+
+        // Attach event listeners
+        renderer.domElement.addEventListener('touchstart', onTap, { passive: false });
+        renderer.domElement.addEventListener('mousedown', onTap);
+
+        // Prevent context menu on long press
+        renderer.domElement.addEventListener('contextmenu', e => e.preventDefault());
+
+        // Resize handler
+        window.addEventListener('resize', onWindowResize, false);
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        // Reset button
+        document.getElementById('reset').addEventListener('click', () => {
+            game.reset();
+            updateBoard();
+            selectedSquare = null;
+            possibleMoves = [];
+            clearHighlights();
+        });
+
+        // Initialize board
+        updateBoard();
+
+        // --- Animation loop ---
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            // Optional: slight camera motion based on selected piece? Not now.
+            
+            renderer.render(scene, camera);
+        }
+        animate();
+
+        // Little extra: make pieces stand out with a subtle rim light effect (already added)
+    </script>
+</body>
+</html>
